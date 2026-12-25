@@ -1,0 +1,227 @@
+# 聪聪学堂 iOS 自动构建（放到仓库 .github/workflows/ios-build.yml）
+#
+# 用途：在没有 Mac 的情况下，用 GitHub Actions 的 macOS runner 编译出可侧载的 .ipa。
+# 触发：仓库 Actions 页面手动点「Run workflow」（默认不随 push 触发，避免消耗 macOS 分钟数）。
+#
+# 产物：CongcongSchool-LiveContainer.ipa（未签名、已剥离 App Extension）
+#   → 直接导入 LiveContainer（推荐，纯手机操作），也可用 AltStore / Sideloadly 侧载。
+#   → 默认同步发布到固定 tag `ios-livecontainer` 的 Release，
+#     手机 Safari 打开直链即可下载到「文件」App，无需登录 GitHub 下载 Actions artifact。
+#
+# 可选：配置以下 Secrets 后，同一流程会额外产出正式签名的 ipa：
+#   IOS_P12_BASE64          Apple Distribution / Apple Development 证书 (.p12) 的 base64
+#   IOS_P12_PASSWORD        .p12 密码
+#   IOS_PROFILE_BASE64      对应 .mobileprovision 的 base64
+#   IOS_PROFILE_UUID        描述文件 UUID（去掉 .mobileprovision 后缀的文件名）
+#   IOS_TEAM_ID             Apple Developer Team ID
+#   IOS_EXPORT_METHOD       development / ad-hoc / app-store-connect（默认 ad-hoc）
+
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_signed:
+        description: '是否尝试正式签名导出（需已配置签名 Secrets）'
+        type: boolean
+        default: false
+      publish_release:
+        description: '把 IPA 发布到 Release，方便手机直接下载导入 LiveContainer'
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: ['apps/mobile/**', '.github/workflows/ios-build.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选择 Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: 安装 XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: 生成 Xcode 工程
+        working-directory: apps/mobile
+        run: |
+          xcodegen generate
+          ls -la ChinaTextbookStudy.xcodeproj
+
+      - name: 解析 Swift 依赖
+        working-directory: apps/mobile
+        run: xcodebuild -resolvePackageDependencies -project ChinaTextbookStudy.xcodeproj -scheme ChinaTextbookStudy
+
+      # 未签名归档：关闭代码签名，绕过免费账号不支持 iCloud KV / App Group 的限制。
+      # 注意：这样产出的 App 在侧载时由 AltStore / Sideloadly 重新签名，
+      # iCloud 同步与桌面小组件共享数据可能不可用（见配套指南）。
+      - name: Archive（未签名）
+        working-directory: apps/mobile
+        run: |
+          xcodebuild archive \
+            -project ChinaTextbookStudy.xcodeproj \
+            -scheme ChinaTextbookStudy \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/CongcongSchool.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -quiet
+
+      # LiveContainer 明确不支持 App Extension（"Generally no. They require extra app ids."），
+      # 保留 PlugIns/*.appex 只会让包变大且可能触发 "invalid IPA package structure"。
+      # App 源码对 App Group 缺失已做静默降级（syncWidgetSnapshot guard-return），
+      # iCloud KVS 在无 entitlement 时仅本机落盘，因此剥离扩展不影响核心答题链路。
+      - name: 打包 LiveContainer 专用 IPA
+        run: |
+          set -euo pipefail
+          IPA="$GITHUB_WORKSPACE/CongcongSchool-LiveContainer.ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP/CongcongSchool.xcarchive/Products/Applications/"*.app \
+                "$RUNNER_TEMP/ipa/Payload/"
+          APP=$(find "$RUNNER_TEMP/ipa/Payload" -maxdepth 1 -name '*.app' -type d -print -quit)
+          echo "Guest app: $APP"
+          rm -rf "$APP/PlugIns" "$APP/Watch" "$APP/_CodeSignature"
+          # 校验 IPA 结构：必须有 Payload/<App>.app/Info.plist 与主可执行文件
+          test -f "$APP/Info.plist"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          test -f "$APP/$EXEC"
+          echo "CFBundleExecutable: $EXEC"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$IPA" Payload
+          ls -lh "$IPA"
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CongcongSchool-LiveContainer-ipa
+          path: CongcongSchool-LiveContainer.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      # 手机端下载：Actions 的 artifact 是 zip 且需登录 GitHub，手机上不好取。
+      # 发布到固定 tag 的 Release 后得到一个稳定直链，Safari 点开即存入「文件」App。
+      - name: 发布到 Release（手机可直接下载）
+        if: ${{ github.event_name == 'push' || inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ios-livecontainer
+        run: |
+          set -euo pipefail
+          IPA="$GITHUB_WORKSPACE/CongcongSchool-LiveContainer.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "更新已有 Release $TAG"
+          else
+            gh release create "$TAG" --title "聪聪学堂 iOS · LiveContainer 版" \
+              --notes "由 GitHub Actions 自动构建的未签名 IPA，供 LiveContainer 导入使用。已剥离 Widget App Extension，Entitlements 不生效，小组件与 iCloud 同步不可用。" \
+              --prerelease
+          fi
+          gh release upload "$TAG" "$IPA" --clobber
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/CongcongSchool-LiveContainer.ipa"
+          {
+            echo "## iPhone 上安装"
+            echo
+            echo "1. 用 Safari 打开并下载 IPA：[$URL]($URL)"
+            echo "2. 打开 LiveContainer → 右上角 **+** → 从「文件」App 选择刚下载的 IPA 导入"
+            echo "3. 长按 App → Settings，按需开启 **Fix Local Notifications** / **Fix File Picker**"
+            echo
+            echo "构建提交：\`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- 以下为可选的正式签名导出 ----------
+      - name: 导入签名证书与描述文件
+        if: ${{ inputs.export_signed || (github.event_name == 'push' && vars.IOS_SIGNED_BUILD == 'true') }}
+        env:
+          P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.IOS_PROFILE_BASE64 }}
+          PROFILE_UUID: ${{ secrets.IOS_PROFILE_UUID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 24)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          echo "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/xcodebuild
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+      - name: Archive（正式签名）
+        if: ${{ inputs.export_signed || (github.event_name == 'push' && vars.IOS_SIGNED_BUILD == 'true') }}
+        working-directory: apps/mobile
+        env:
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          xcodebuild archive \
+            -project ChinaTextbookStudy.xcodeproj \
+            -scheme ChinaTextbookStudy \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/CongcongSchool-signed.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            -quiet
+
+      - name: 导出签名 IPA
+        if: ${{ inputs.export_signed || (github.event_name == 'push' && vars.IOS_SIGNED_BUILD == 'true') }}
+        env:
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          PROFILE_UUID: ${{ secrets.IOS_PROFILE_UUID }}
+          EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD || 'ad-hoc' }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>$EXPORT_METHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>provisioningProfiles</key><dict>
+              <key>com.wuwangzhang1216.congcongschool</key><string>$PROFILE_UUID</string>
+              <key>com.wuwangzhang1216.congcongschool.widget</key><string>$PROFILE_UUID</string>
+            </dict>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/CongcongSchool-signed.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -quiet
+          cp "$RUNNER_TEMP/export/"*.ipa "$GITHUB_WORKSPACE/CongcongSchool-signed.ipa"
+          ls -lh "$GITHUB_WORKSPACE/CongcongSchool-signed.ipa"
+
+      - name: 上传签名 IPA
+        if: ${{ inputs.export_signed || (github.event_name == 'push' && vars.IOS_SIGNED_BUILD == 'true') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CongcongSchool-signed-ipa
+          path: CongcongSchool-signed.ipa
+          if-no-files-found: error
+          retention-days: 30
