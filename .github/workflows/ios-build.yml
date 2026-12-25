@@ -29,6 +29,15 @@ on:
         description: '把 IPA 发布到 Release，方便手机直接下载导入 LiveContainer'
         type: boolean
         default: true
+      runner:
+        description: '构建机（arm64 池拥挤时改选 Intel 池）'
+        type: choice
+        default: 'macos-15-intel'
+        options:
+          - 'macos-15-intel'
+          - 'macos-26-intel'
+          - 'macos-15'
+          - 'macos-26'
   push:
     branches: [main]
     paths: ['apps/mobile/**', '.github/workflows/ios-build.yml']
@@ -42,7 +51,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # arm64 macOS runner（macos-15 / macos-26，M1 3 核 7GB）在高负载期常排队 15 分钟后被取消；
+    # Intel 池（macos-15-intel / macos-26-intel，4 核 14GB）是独立容量池，通常能立刻分到机器。
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
