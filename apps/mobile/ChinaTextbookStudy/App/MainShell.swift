@@ -54,7 +54,9 @@ struct MainShell: View {
 
     private var workspace: some View {
         GeometryReader { window in
-            let wide = window.size.width >= 850
+            // 只在真正的宽屏平板/横屏大屏显示侧栏。折叠屏展开（约 890pt）把
+            // 全部宽度留给答题内容，避免侧栏挤占空间导致题目反复换行重排。
+            let wide = (window.size.width / 32).rounded() * 32 >= 1000
             HStack(spacing: 0) {
                 if wide && !hideTabBar {
                     sidebar

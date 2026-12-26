@@ -18,12 +18,19 @@ struct PracticeQuestionView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 620
-            let tall = wide && geometry.size.height > 860
+            // 折叠屏（iPhone Duo 外屏 ~466x678 / 内屏 ~890x626）在开合或窗口微调时
+            // 尺寸可能逐帧变化。先量化到 32pt 网格再判断档位，避免阈值附近来回切换
+            // 引起题干与选项反复重排（视觉上的「字不断跳动」）。
+            let qWidth = (geometry.size.width / 32).rounded() * 32
+            let qHeight = (geometry.size.height / 32).rounded() * 32
+            let wide = qWidth >= 620
+            let tall = wide && qHeight > 860
             let showMascot = !typeSize.isAccessibilitySize && question.question.count <= (wide ? 90 : 52)
             ScrollView {
-                let split = geometry.size.width >= 850 && !typeSize.isAccessibilitySize
-                let compact = geometry.size.width <= 390 && geometry.size.height < 610 && !typeSize.isAccessibilitySize
+                // 矮宽内屏走左右分栏：题干在左、作答区在右，避免垂直空间被压扁。
+                let split = qWidth >= 720 && !typeSize.isAccessibilitySize
+                // 矮竖外屏用紧凑间距，保证题目与选项尽量同屏可见。
+                let compact = qWidth <= 500 && qHeight < 720 && !typeSize.isAccessibilitySize
                 let layout = split ? AnyLayout(HStackLayout(alignment: .center, spacing: 40))
                                    : AnyLayout(VStackLayout(alignment: .leading, spacing: wide ? 32 : compact ? 10 : 20))
                 layout {
@@ -54,7 +61,7 @@ struct PracticeQuestionView: View {
                             HStack(spacing: 12) {
                                 let verdict = phase == .checked ? isCorrect : nil
                                 MascotView(mood: verdict == true ? .cheer : (retry && verdict == nil ? .wave : .think),
-                                           size: split ? (tall ? 172 : 142) : tall ? 184 : wide ? 140 : compact ? 70 : 88,
+                                           size: split ? (tall ? 172 : 120) : tall ? 184 : wide ? 140 : compact ? 70 : 88,
                                            reactTo: answerMascot.reaction(correct: verdict, inPrompt: true),
                                            reactKey: answerMascot.key(checked: verdict != nil), narrates: true)
                                     .background {
@@ -94,7 +101,8 @@ struct PracticeQuestionView: View {
                 .padding(.horizontal, LearningLayout.pagePadding)
                 .padding(.top, wide ? 32 : compact ? 4 : 12)
                 .padding(.bottom, 24)
-                .frame(minHeight: wide ? geometry.size.height * 0.9 : 0)
+                // 不再以 geometry.size.height 设定内容最小高度：ScrollView 内容高度
+                // 反过来影响 GeometryReader 会形成布局反馈，是文字跳动的直接来源之一。
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -121,6 +129,8 @@ struct PracticeQuestionView: View {
             .duoFont(question.question.count > 24 ? .subhead : .heading, weight: .semibold)
             .foregroundStyle(DuoColors.ink)
             .lineSpacing(5)
+            // 题干高度只由文本决定，不被可用高度压缩后再反复重排。
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -218,26 +228,29 @@ private struct AnswerTileLabel: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            if typeSize <= .xxLarge, let number = text.range(of: #"[0-9]{1,2}"#, options: .regularExpression),
-               text.range(of: #"^第?\s*[0-9]{1,2}\s*\p{Han}{0,2}$"#, options: .regularExpression) != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    let prefix = text[..<number.lowerBound].trimmingCharacters(in: .whitespaces)
-                    let unit = text[number.upperBound...].trimmingCharacters(in: .whitespaces)
-                    if !prefix.isEmpty { Text(prefix).duoFont(.subhead, weight: .bold) }
-                    Text(String(text[number]))
-                        .duoNumeral(.display, weight: .black)
-                        .foregroundStyle(state == .default ? DuoColors.linkInk : DuoColors.ink)
-                        .shadow(color: (state == .default ? DuoColors.secondary : state.ledgeColor).opacity(0.38), radius: 0, y: 2)
-                    if !unit.isEmpty { Text(unit).duoFont(.subhead, weight: .bold) }
-                }
-                .fixedSize()
+        // 按文本内容而非 ViewThatFits 的宽度试探选择排版：折叠屏尺寸微变时
+        // 不会在两套样式之间反复切换，避免选项文字跳动。
+        if typeSize <= .xxLarge,
+           let number = text.range(of: #"[0-9]{1,2}"#, options: .regularExpression),
+           text.range(of: #"^第?\s*[0-9]{1,2}\s*\p{Han}{0,2}$"#, options: .regularExpression) != nil {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                let prefix = text[..<number.lowerBound].trimmingCharacters(in: .whitespaces)
+                let unit = text[number.upperBound...].trimmingCharacters(in: .whitespaces)
+                if !prefix.isEmpty { Text(prefix).duoFont(.subhead, weight: .bold) }
+                Text(String(text[number]))
+                    .duoNumeral(.display, weight: .black)
+                    .foregroundStyle(state == .default ? DuoColors.linkInk : DuoColors.ink)
+                    .shadow(color: (state == .default ? DuoColors.secondary : state.ledgeColor).opacity(0.38), radius: 0, y: 2)
+                if !unit.isEmpty { Text(unit).duoFont(.subhead, weight: .bold) }
             }
+            .fixedSize()
+            .frame(maxWidth: .infinity)
+        } else {
             Text(text)
                 .duoFont(.heading)
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: .infinity)
     }
 }
 

@@ -33,10 +33,12 @@ struct LearningCelebrationBody<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         GeometryReader { geometry in
+            // 量化宽度并以固定内边距替代高度依赖，避免折叠屏尺寸微调触发
+            // ScrollView 内容高度与 GeometryReader 之间的布局反馈。
+            let qWidth = (geometry.size.width / 32).rounded() * 32
             ScrollView {
                 content
-                    .frame(width: min(LearningLayout.contentWidth - 40, max(0, geometry.size.width - 40)))
-                    .frame(minHeight: max(0, geometry.size.height - 40))
+                    .frame(width: min(LearningLayout.contentWidth - 40, max(0, qWidth - 40)))
                     .padding(20)
                     .frame(maxWidth: .infinity)
             }

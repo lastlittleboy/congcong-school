@@ -49,18 +49,21 @@ struct OnboardingView: View {
                 .frame(maxWidth: LearningLayout.contentWidth)
             }
             GeometryReader { window in
-                let wide = window.size.width > 760 && !typeSize.isAccessibilitySize
+                // 折叠屏开合时窗口尺寸可能逐帧变化，量化后再用于布局计算。
+                let qSize = CGSize(width: (window.size.width / 32).rounded() * 32,
+                                   height: (window.size.height / 32).rounded() * 32)
+                let wide = qSize.width > 760 && !typeSize.isAccessibilitySize
                 ScrollView {
                     Group {
                         switch step {
-                        case 0: greeting(size: window.size)
+                        case 0: greeting(size: qSize)
                         case 1: bookSelection
                         case 2: goalSelection
                         default: notificationPrimer
                         }
                     }
                     .frame(maxWidth: wide && step == 1 ? 820 : 600)
-                    .frame(minHeight: max(0, window.size.height - 40), alignment: step == 1 ? .top : .center)
+                    .frame(minHeight: max(0, qSize.height - 40), alignment: step == 1 ? .top : .center)
                     .padding(20)
                     .frame(maxWidth: .infinity)
                 }
